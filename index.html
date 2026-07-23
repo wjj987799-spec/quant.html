@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>单网页 A股量化选股终端</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+</head>
+<body class="bg-gray-900 text-gray-100 min-h-screen p-2 md:p-6">
+    <div id="app" class="max-w-5xl mx-auto">
+        
+        <!-- 头部信息 -->
+        <div class="mb-6 flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+            <div>
+                <h1 class="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 to-teal-400">
+                    ⚡ 浏览器实时量化引擎
+                </h1>
+                <p class="text-xs text-gray-400 mt-1">完全基于浏览器本地算力计算 | 实时连接公开行情接口</p>
+            </div>
+            <button @click="fetchAndCalculate" :disabled="loading" 
+                class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg text-sm font-medium transition disabled:opacity-50">
+                {{ loading ? '🔄 拼命计算中...' : '▶ 开始拉取并计算' }}
+            </button>
+        </div>
+
+        <!-- 因子权重控制器 -->
+        <div class="bg-gray-800 rounded-xl p-4 mb-6 border border-gray-700">
+            <h2 class="text-sm text-gray-400 mb-4">滑动调整多因子权重 (自动触发重算)</h2>
+            <div class="grid grid-cols-1 md:grid-cols-4 gap-6 text-sm">
+                <div v-for="(val, key) in weights" :key="key">
+                    <div class="flex justify-between mb-1">
+                        <span class="text-gray-300">{{ factorNames[key] }}</span>
+                        <span class="text-blue-400 font-mono">{{ val.toFixed(2) }}</span>
+                    </div>
+                    <input type="range" min="-1" max="1" step="0.05" v-model.number="weights[key]" @input="recalculate" class="w-full accent-blue-500">
+                </div>
+            </div>
+        </div>
+
+        <!-- 结果表格 -->
+        <div class="bg-gray-800 rounded-xl border border-gray-700 overflow-hidden shadow-xl">
+            <div class="overflow-x-auto">
+                <table class="w-full text-left text-sm whitespace-nowrap">
+                    <thead class="bg-gray-900/50 text-gray-400 text-xs">
+                        <tr>
+                            <th class="p-4 font-medium">排名</th>
+                            <th class="p-4 font-medium">代码</th>
+                            <th class="p-4 font-medium">股票名称</th>
+                            <th class="p-4 font-medium">最新价</th>
+                            <th class="p-4 font-medium">涨跌幅</th>
+                            <th class="p-4 font-medium">PE(动态)</th>
+                            <th class="p-4 font-medium">PB</th>
+                            <th class="p-4 font-medium">换手率</th>
+                            <th class="p-4 font-medium">总市值(亿)</th>
+                            <th class="p-4 font-medium text-right">量化得分</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-700/50">
+                        <tr v-if="stocks.length === 0">
+                            <td colspan="10" class="p-8 text-center text-gray-500">
+                                {{ loading ? '正在从接口拉取 5000+ 只股票数据并进行矩阵运算...' : '点击上方按钮开始选股' }}
+                            </td>
+                        </tr>
+                        <tr v-for="s in stocks" :key="s.code" class="hover:bg-gray-700/30 transition">
+                            <td class="p-4 text-amber-400 font-bold">#{{ s.rank }}</td>
+                            <td class="p-4 text-gray-400 font-mono">{{ s.code }}</td>
+                            <td class="p-4 text-gray-100">{{ s.name }}</td>
+                            <td class="p-4 font-mono">¥{{ s.price }}</td>
+                            <td class="p-4 font-mono" :class="s.pct_chg > 0 ? 'text-red-400' : 'text-green-400'">
+                                {{ s.pct_chg > 0 ? '+' : '' }}{{ s.pct_chg }}%
+                            </td>
+                            <td class="p-4 font-mono">{{ s.pe }}</td>
+                            <td class="p-4 font-mono">{{ s.pb }}</td>
+                            <td class="p-4 font-mono">{{ s.turnover }}%</td>
+                            <td class="p-4 font-mono">{{ s.total_mv_yi }}</td>
+                            <td class="p-4 font-mono font-bold text-blue-400 text-right">{{ s.score.toFixed(4) }}</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const { createApp, ref, reactive } = Vue;
+
+        createApp({
+            setup() {
+                const loading = ref(false);
+                const stocks = ref([]);
+                let rawData = []; // 缓存全市场清洗后的数据，拖拽滑块时无需重新网络请求
+
+                const weights = reactive({
+                    pe_inv: 0.35,
+                    pb_inv: 0.25,
+                    turnover: -0.20,
+                    pct_chg: 0.20
+                });
+
+                const factorNames = {
+                    pe_inv: '低估值 (1/PE)',
+                    pb_inv: '安全边际 (1/PB)',
+                    turnover: '流动性 (换手率)',
+                    pct_chg: '动量 (涨跌幅)'
+                };
+
+                // --- 统计学与数学工具函数 ---
+                const getMedian = (arr) => {
+                    if (arr.length === 0) return 0;
+                    const sorted = [...arr].sort((a, b) => a - b);
+                    const mid = Math.floor(sorted.length / 2);
+                    return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+                };
+
+                const getMad = (arr, median) => {
+                    const diffs = arr.map(x => Math.abs(x - median));
+                    return getMedian(diffs);
+                };
+
+                const getMean = (arr) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+                
+                const getStd = (arr, mean) => {
+                    if (arr.length <= 1) return 0;
+                    const variance = arr.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / arr.length;
+                    return Math.sqrt(variance);
+                };
+
+                // --- 核心量化打分逻辑 ---
+                const recalculate = () => {
+                    if (rawData.length === 0) return;
+                    
+                    // 1. 提取各个因子的数组以便计算截面统计量
+                    const factors = ['pe_inv', 'pb_inv', 'turnover', 'pct_chg'];
+                    const stats = {};
+
+                    factors.forEach(f => {
+                        const arr = rawData.map(item => item[f]);
+                        const median = getMedian(arr);
+                        const mad = getMad(arr, median);
+                        
+                        // MAD去极值上下限 (使用 3倍)
+                        const limit = 3 * 1.4826 * mad;
+                        const upper = median + limit;
+                        const lower = median - limit;
+                        
+                        // 裁剪极端值
+                        const clippedArr = arr.map(x => Math.max(lower, Math.min(upper, x)));
+                        
+                        // 计算去极值后的均值和标准差用于 Z-Score
+                        stats[f] = {
+                            mean: getMean(clippedArr),
+                            std: getStd(clippedArr, getMean(clippedArr)),
+                            lower: lower,
+                            upper: upper
+                        };
+                    });
+
+                    // 2. 为每只股票计算 Z-Score 复合得分
+                    rawData.forEach(item => {
+                        let totalScore = 0;
+                        factors.forEach(f => {
+                            let val = item[f];
+                            // 单点去极值
+                            val = Math.max(stats[f].lower, Math.min(stats[f].upper, val));
+                            // 单点标准化 Z-Score
+                            let zScore = stats[f].std === 0 ? 0 : (val - stats[f].mean) / stats[f].std;
+                            // 乘以权重
+                            totalScore += zScore * weights[f];
+                        });
+                        item.score = totalScore;
+                    });
+
+                    // 3. 排序并取 Top 50
+                    stocks.value = [...rawData]
+                        .sort((a, b) => b.score - a.score)
+                        .slice(0, 50)
+                        .map((item, index) => ({ ...item, rank: index + 1 }));
+                };
+
+                // --- 获取数据 ---
+                const fetchAndCalculate = async () => {
+                    loading.value = true;
+                    try {
+                        // 借用东方财富前端公开行情接口，自带跨域支持 (CORS)
+                        const url = 'https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=6000&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048&fields=f2,f3,f8,f9,f12,f14,f20,f23';
+                        const res = await fetch(url);
+                        const json = await res.json();
+                        
+                        if (!json.data || !json.data.diff) throw new Error("数据格式异常");
+
+                        // 字段映射与清洗
+                        rawData = json.data.diff.map(item => ({
+                            code: item.f12,
+                            name: item.f14,
+                            price: Number(item.f2),
+                            pct_chg: Number(item.f3),
+                            turnover: Number(item.f8),
+                            pe: Number(item.f9),
+                            pb: Number(item.f23),
+                            total_mv_yi: (Number(item.f20) / 100000000).toFixed(2) // 转换为亿元
+                        })).filter(x => 
+                            !isNaN(x.pe) && !isNaN(x.pb) && !isNaN(x.price) && // 剔除停牌和无数据
+                            x.pe > 0 && x.pb > 0 && x.price > 0 && // 剔除亏损和资不抵债
+                            !x.name.includes('ST') && !x.name.includes('退') && !x.name.includes('N')
+                        );
+
+                        // 生成倒数因子 (越高越好)
+                        rawData.forEach(x => {
+                            x.pe_inv = 1 / x.pe;
+                            x.pb_inv = 1 / x.pb;
+                        });
+
+                        recalculate(); // 触发打分
+
+                    } catch (error) {
+                        alert("数据获取失败，可能由于网络原因或接口调整：" + error.message);
+                    } finally {
+                        loading.value = false;
+                    }
+                };
+
+                return { loading, stocks, weights, factorNames, fetchAndCalculate, recalculate };
+            }
+        }).mount('#app');
+    </script>
+</body>
+</html>
